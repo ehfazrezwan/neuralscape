@@ -120,7 +120,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Run contract floor suite on Python 3.10
@@ -243,7 +243,7 @@ jobs:
       NEO4J_USER: neo4j
       NEO4J_DATABASE: neo4j
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Verify and record candidate
