@@ -18,6 +18,10 @@ services:
     environment:
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neuralscape}
       NEO4J_initial_dbms_default__database: ${NEO4J_DATABASE:-memory}
+      # Some platforms pass every app variable to every service. The neo4j image turns any
+      # NEO4J_* variable into a config setting, so the app's NEO4J_DATABASE / NEO4J_USER /
+      # NEO4J_PASSWORD would become unknown settings and strict validation would refuse to start.
+      NEO4J_server_config_strict__validation_enabled: "false"
     volumes:
       - neo4j_data:/data
     restart: unless-stopped
