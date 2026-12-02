@@ -1,0 +1,430 @@
+# Single-file stack for PaaS deployers that take one compose file and build from git
+# (e.g. Coolify's "Docker Compose" build pack). Equivalent to
+#   docker-compose.yml + docker-compose.vps.yml
+# for the base production stack (neo4j, redis, qdrant, the API and its three workers,
+# autoheal), with these differences:
+#   - nothing is published on the host: the platform's reverse proxy routes the public
+#     domain to the `neuralscape` service on port 8199;
+#   - every variable the base file reads from `.env` via `env_file` is listed explicitly
+#     (`KEY: ${KEY}`), because these platforms inject configuration by interpolation.
+#     Set the values in the platform; none are committed here;
+#   - the Obsidian vault is a named volume (`vault_data`) instead of a host bind mount;
+#   - optional extras (docling, cbm-bridge, resolver-svc, test runner, cloudflared) are
+#     left out; the ingest worker falls back to MarkItDown when docling is absent.
+# Neo4j is pinned to an exact 5.26 patch so a redeploy never upgrades the store format.
+services:
+  neo4j:
+    image: neo4j:5.26.28-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neuralscape}
+      NEO4J_initial_dbms_default__database: ${NEO4J_DATABASE:-memory}
+      # Some platforms pass every app variable to every service. The neo4j image turns any
+      # NEO4J_* variable into a config setting, so the app's NEO4J_DATABASE / NEO4J_USER /
+      # NEO4J_PASSWORD would become unknown settings and strict validation would refuse to start.
+      NEO4J_server_config_strict__validation_enabled: "false"
+    volumes:
+      - neo4j_data:/data
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "${NEO4J_PASSWORD:-neuralscape}", "RETURN 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:v1.15.0
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/6333'"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  neuralscape:
+    build:
+      context: .
+      dockerfile: neuralscape-service/Dockerfile
+      target: runtime
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    environment:
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-neuralscape}"
+      NEO4J_USER: "${NEO4J_USER}"
+      NEO4J_DATABASE: "${NEO4J_DATABASE:-memory}"
+      NEURALSCAPE_USER_TOKEN_SECRET: "${NEURALSCAPE_USER_TOKEN_SECRET}"
+      NEURALSCAPE_API_KEY: "${NEURALSCAPE_API_KEY}"
+      NEURALSCAPE_PUBLIC_URL: "${NEURALSCAPE_PUBLIC_URL}"
+      GEMINI_LLM_MODEL: "${GEMINI_LLM_MODEL:-gemini-3.1-flash-lite}"
+      GEMINI_LLM_FALLBACK_MODEL: "${GEMINI_LLM_FALLBACK_MODEL}"
+      GEMINI_EMBEDDER_MODEL: "${EMBEDDING_MODEL_NAME:-gemini-embedding-001}"
+      MCP_TRANSPORT: "http"
+      LOG_LEVEL: "${LOG_LEVEL}"
+      LOG_FORMAT: "${LOG_FORMAT}"
+      ARQ_QUEUE_NAME: "${ARQ_QUEUE_NAME}"
+      ARQ_MAX_RETRIES: "${ARQ_MAX_RETRIES}"
+      ARQ_JOB_TIMEOUT: "${ARQ_JOB_TIMEOUT}"
+      DEDUP_SIMILARITY_THRESHOLD: "${DEDUP_SIMILARITY_THRESHOLD}"
+      DEDUP_BATCH_SIZE: "${DEDUP_BATCH_SIZE}"
+      LLM_MAX_RETRIES: "${LLM_MAX_RETRIES}"
+      LLM_RETRY_BASE_DELAY: "${LLM_RETRY_BASE_DELAY}"
+      LLM_RETRY_MAX_DELAY: "${LLM_RETRY_MAX_DELAY}"
+      DEFAULT_USER_ID: "${DEFAULT_USER_ID}"
+      NEURALSCAPE_EXTENSIONS: "${NEURALSCAPE_EXTENSIONS}"
+      WIKI_SYNTHESIZER_ENABLED: "${WIKI_SYNTHESIZER_ENABLED}"
+      LLM_GATEWAY_ENABLED: "${LLM_GATEWAY_ENABLED}"
+      LLM_GATEWAY_BASE_URL: "${LLM_GATEWAY_BASE_URL}"
+      LLM_GATEWAY_API_KEY: "${LLM_GATEWAY_API_KEY}"
+      LLM_GATEWAY_GRAPHITI_ENABLED: "${LLM_GATEWAY_GRAPHITI_ENABLED}"
+      AUTH_PROVIDER: "${AUTH_PROVIDER}"
+      GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID}"
+      GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET}"
+      AUTH_EMAIL_ALLOWLIST: "${AUTH_EMAIL_ALLOWLIST}"
+      AUTH_IDENTITY_MAP: "${AUTH_IDENTITY_MAP}"
+      STRATEGY_SYNTHESIZER_ENABLED: "${STRATEGY_SYNTHESIZER_ENABLED}"
+      EXEMPLAR_STORE_ENABLED: "${EXEMPLAR_STORE_ENABLED:-false}"
+      DOCLING_EXTRACT_IMAGES: "${DOCLING_EXTRACT_IMAGES}"
+      DOCLING_TIMEOUT_S: "${DOCLING_TIMEOUT_S}"
+      DREAMING_ENABLED: "${DREAMING_ENABLED:-false}"
+      DREAMING_CRON_ANCHOR_HOUR: "${DREAMING_CRON_ANCHOR_HOUR}"
+      DICTATOR_USER_IDS: "${DICTATOR_USER_IDS}"
+      NEO4J_URI: "neo4j://neo4j:7687"
+      QDRANT_URL: "http://qdrant:6333"
+      REDIS_URL: "redis://redis:6379"
+      OBSIDIAN_VAULT_PATH: "/data/vault"
+      UVICORN_WORKERS: "${UVICORN_WORKERS:-1}"
+      TO_THREAD_MAX_WORKERS: "${TO_THREAD_MAX_WORKERS:-0}"
+      DREAMING_OBSIDIAN_VAULT_PATH: "/data/vault"
+      INGEST_STORAGE_DIR: "/data/ingest"
+      EXEMPLAR_STORE_DIR: "/data/exemplars"
+    volumes:
+      - vault_data:/data/vault
+      - ingest_data:/data/ingest
+      - exemplar_data:/data/exemplars
+    restart: unless-stopped
+    labels:
+      com.neuralscape.autoheal: "true"
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8199/health/live')\""]
+      interval: 10s
+      timeout: 15s
+      retries: 5
+      start_period: 90s
+
+  neuralscape-worker:
+    build:
+      context: .
+      dockerfile: neuralscape-service/Dockerfile
+      target: runtime
+    command: ["arq", "worker.WorkerSettings"]
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    environment:
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-neuralscape}"
+      NEO4J_USER: "${NEO4J_USER}"
+      NEO4J_DATABASE: "${NEO4J_DATABASE:-memory}"
+      NEURALSCAPE_USER_TOKEN_SECRET: "${NEURALSCAPE_USER_TOKEN_SECRET}"
+      NEURALSCAPE_API_KEY: "${NEURALSCAPE_API_KEY}"
+      NEURALSCAPE_PUBLIC_URL: "${NEURALSCAPE_PUBLIC_URL}"
+      GEMINI_LLM_MODEL: "${GEMINI_LLM_MODEL:-gemini-3.1-flash-lite}"
+      GEMINI_LLM_FALLBACK_MODEL: "${GEMINI_LLM_FALLBACK_MODEL}"
+      GEMINI_EMBEDDER_MODEL: "${EMBEDDING_MODEL_NAME:-gemini-embedding-001}"
+      MCP_TRANSPORT: "${MCP_TRANSPORT}"
+      LOG_LEVEL: "${LOG_LEVEL}"
+      LOG_FORMAT: "${LOG_FORMAT}"
+      ARQ_QUEUE_NAME: "${ARQ_QUEUE_NAME}"
+      ARQ_MAX_RETRIES: "${ARQ_MAX_RETRIES}"
+      ARQ_JOB_TIMEOUT: "${ARQ_JOB_TIMEOUT}"
+      DEDUP_SIMILARITY_THRESHOLD: "${DEDUP_SIMILARITY_THRESHOLD}"
+      DEDUP_BATCH_SIZE: "${DEDUP_BATCH_SIZE}"
+      LLM_MAX_RETRIES: "${LLM_MAX_RETRIES}"
+      LLM_RETRY_BASE_DELAY: "${LLM_RETRY_BASE_DELAY}"
+      LLM_RETRY_MAX_DELAY: "${LLM_RETRY_MAX_DELAY}"
+      DEFAULT_USER_ID: "${DEFAULT_USER_ID}"
+      NEURALSCAPE_EXTENSIONS: "${NEURALSCAPE_EXTENSIONS}"
+      WIKI_SYNTHESIZER_ENABLED: "${WIKI_SYNTHESIZER_ENABLED}"
+      LLM_GATEWAY_ENABLED: "${LLM_GATEWAY_ENABLED}"
+      LLM_GATEWAY_BASE_URL: "${LLM_GATEWAY_BASE_URL}"
+      LLM_GATEWAY_API_KEY: "${LLM_GATEWAY_API_KEY}"
+      LLM_GATEWAY_GRAPHITI_ENABLED: "${LLM_GATEWAY_GRAPHITI_ENABLED}"
+      AUTH_PROVIDER: "${AUTH_PROVIDER}"
+      GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID}"
+      GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET}"
+      AUTH_EMAIL_ALLOWLIST: "${AUTH_EMAIL_ALLOWLIST}"
+      AUTH_IDENTITY_MAP: "${AUTH_IDENTITY_MAP}"
+      STRATEGY_SYNTHESIZER_ENABLED: "${STRATEGY_SYNTHESIZER_ENABLED}"
+      EXEMPLAR_STORE_ENABLED: "${EXEMPLAR_STORE_ENABLED}"
+      DOCLING_EXTRACT_IMAGES: "${DOCLING_EXTRACT_IMAGES}"
+      DOCLING_TIMEOUT_S: "${DOCLING_TIMEOUT_S}"
+      DREAMING_ENABLED: "${DREAMING_ENABLED}"
+      DREAMING_CRON_ANCHOR_HOUR: "${DREAMING_CRON_ANCHOR_HOUR}"
+      DICTATOR_USER_IDS: "${DICTATOR_USER_IDS}"
+      NEO4J_URI: "neo4j://neo4j:7687"
+      QDRANT_URL: "http://qdrant:6333"
+      REDIS_URL: "redis://redis:6379"
+      OBSIDIAN_VAULT_PATH: "/data/vault"
+    volumes:
+      - vault_data:/data/vault
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import sys; sys.exit(0)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  neuralscape-graph-worker:
+    build:
+      context: .
+      dockerfile: neuralscape-service/Dockerfile
+      target: runtime
+    command: ["arq", "worker.GraphWorkerSettings"]
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    environment:
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-neuralscape}"
+      NEO4J_USER: "${NEO4J_USER}"
+      NEO4J_DATABASE: "${NEO4J_DATABASE:-memory}"
+      NEURALSCAPE_USER_TOKEN_SECRET: "${NEURALSCAPE_USER_TOKEN_SECRET}"
+      NEURALSCAPE_API_KEY: "${NEURALSCAPE_API_KEY}"
+      NEURALSCAPE_PUBLIC_URL: "${NEURALSCAPE_PUBLIC_URL}"
+      GEMINI_LLM_MODEL: "${GEMINI_LLM_MODEL:-gemini-3.1-flash-lite}"
+      GEMINI_LLM_FALLBACK_MODEL: "${GEMINI_LLM_FALLBACK_MODEL}"
+      GEMINI_EMBEDDER_MODEL: "${EMBEDDING_MODEL_NAME:-gemini-embedding-001}"
+      MCP_TRANSPORT: "${MCP_TRANSPORT}"
+      LOG_LEVEL: "${LOG_LEVEL}"
+      LOG_FORMAT: "${LOG_FORMAT}"
+      ARQ_QUEUE_NAME: "${ARQ_QUEUE_NAME}"
+      ARQ_MAX_RETRIES: "${ARQ_MAX_RETRIES}"
+      ARQ_JOB_TIMEOUT: "${ARQ_JOB_TIMEOUT}"
+      DEDUP_SIMILARITY_THRESHOLD: "${DEDUP_SIMILARITY_THRESHOLD}"
+      DEDUP_BATCH_SIZE: "${DEDUP_BATCH_SIZE}"
+      LLM_MAX_RETRIES: "${LLM_MAX_RETRIES}"
+      LLM_RETRY_BASE_DELAY: "${LLM_RETRY_BASE_DELAY}"
+      LLM_RETRY_MAX_DELAY: "${LLM_RETRY_MAX_DELAY}"
+      DEFAULT_USER_ID: "${DEFAULT_USER_ID}"
+      NEURALSCAPE_EXTENSIONS: "${NEURALSCAPE_EXTENSIONS}"
+      WIKI_SYNTHESIZER_ENABLED: "${WIKI_SYNTHESIZER_ENABLED}"
+      LLM_GATEWAY_ENABLED: "${LLM_GATEWAY_ENABLED}"
+      LLM_GATEWAY_BASE_URL: "${LLM_GATEWAY_BASE_URL}"
+      LLM_GATEWAY_API_KEY: "${LLM_GATEWAY_API_KEY}"
+      LLM_GATEWAY_GRAPHITI_ENABLED: "${LLM_GATEWAY_GRAPHITI_ENABLED}"
+      AUTH_PROVIDER: "${AUTH_PROVIDER}"
+      GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID}"
+      GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET}"
+      AUTH_EMAIL_ALLOWLIST: "${AUTH_EMAIL_ALLOWLIST}"
+      AUTH_IDENTITY_MAP: "${AUTH_IDENTITY_MAP}"
+      STRATEGY_SYNTHESIZER_ENABLED: "${STRATEGY_SYNTHESIZER_ENABLED:-false}"
+      EXEMPLAR_STORE_ENABLED: "${EXEMPLAR_STORE_ENABLED}"
+      DOCLING_EXTRACT_IMAGES: "${DOCLING_EXTRACT_IMAGES}"
+      DOCLING_TIMEOUT_S: "${DOCLING_TIMEOUT_S}"
+      DREAMING_ENABLED: "${DREAMING_ENABLED:-false}"
+      DREAMING_CRON_ANCHOR_HOUR: "${DREAMING_CRON_ANCHOR_HOUR:-3}"
+      DICTATOR_USER_IDS: "${DICTATOR_USER_IDS}"
+      NEO4J_URI: "neo4j://neo4j:7687"
+      QDRANT_URL: "http://qdrant:6333"
+      REDIS_URL: "redis://redis:6379"
+      OBSIDIAN_VAULT_PATH: "/data/vault"
+      DREAMING_OBSIDIAN_VAULT_PATH: "/data/vault"
+    volumes:
+      - vault_data:/data/vault
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import sys; sys.exit(0)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  neuralscape-ingest-worker:
+    build:
+      context: .
+      dockerfile: neuralscape-service/Dockerfile
+      target: runtime
+    command: ["arq", "worker.IngestWorkerSettings"]
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    environment:
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-neuralscape}"
+      NEO4J_USER: "${NEO4J_USER}"
+      NEO4J_DATABASE: "${NEO4J_DATABASE:-memory}"
+      NEURALSCAPE_USER_TOKEN_SECRET: "${NEURALSCAPE_USER_TOKEN_SECRET}"
+      NEURALSCAPE_API_KEY: "${NEURALSCAPE_API_KEY}"
+      NEURALSCAPE_PUBLIC_URL: "${NEURALSCAPE_PUBLIC_URL}"
+      GEMINI_LLM_MODEL: "${GEMINI_LLM_MODEL:-gemini-3.1-flash-lite}"
+      GEMINI_LLM_FALLBACK_MODEL: "${GEMINI_LLM_FALLBACK_MODEL}"
+      GEMINI_EMBEDDER_MODEL: "${EMBEDDING_MODEL_NAME:-gemini-embedding-001}"
+      MCP_TRANSPORT: "${MCP_TRANSPORT}"
+      LOG_LEVEL: "${LOG_LEVEL}"
+      LOG_FORMAT: "${LOG_FORMAT}"
+      ARQ_QUEUE_NAME: "${ARQ_QUEUE_NAME}"
+      ARQ_MAX_RETRIES: "${ARQ_MAX_RETRIES}"
+      ARQ_JOB_TIMEOUT: "${ARQ_JOB_TIMEOUT}"
+      DEDUP_SIMILARITY_THRESHOLD: "${DEDUP_SIMILARITY_THRESHOLD}"
+      DEDUP_BATCH_SIZE: "${DEDUP_BATCH_SIZE}"
+      LLM_MAX_RETRIES: "${LLM_MAX_RETRIES}"
+      LLM_RETRY_BASE_DELAY: "${LLM_RETRY_BASE_DELAY}"
+      LLM_RETRY_MAX_DELAY: "${LLM_RETRY_MAX_DELAY}"
+      DEFAULT_USER_ID: "${DEFAULT_USER_ID}"
+      NEURALSCAPE_EXTENSIONS: "${NEURALSCAPE_EXTENSIONS}"
+      WIKI_SYNTHESIZER_ENABLED: "${WIKI_SYNTHESIZER_ENABLED}"
+      LLM_GATEWAY_ENABLED: "${LLM_GATEWAY_ENABLED}"
+      LLM_GATEWAY_BASE_URL: "${LLM_GATEWAY_BASE_URL}"
+      LLM_GATEWAY_API_KEY: "${LLM_GATEWAY_API_KEY}"
+      LLM_GATEWAY_GRAPHITI_ENABLED: "${LLM_GATEWAY_GRAPHITI_ENABLED}"
+      AUTH_PROVIDER: "${AUTH_PROVIDER}"
+      GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID}"
+      GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET}"
+      AUTH_EMAIL_ALLOWLIST: "${AUTH_EMAIL_ALLOWLIST}"
+      AUTH_IDENTITY_MAP: "${AUTH_IDENTITY_MAP}"
+      STRATEGY_SYNTHESIZER_ENABLED: "${STRATEGY_SYNTHESIZER_ENABLED}"
+      EXEMPLAR_STORE_ENABLED: "${EXEMPLAR_STORE_ENABLED:-false}"
+      DOCLING_EXTRACT_IMAGES: "${DOCLING_EXTRACT_IMAGES:-false}"
+      DOCLING_TIMEOUT_S: "${DOCLING_TIMEOUT_S}"
+      DREAMING_ENABLED: "${DREAMING_ENABLED}"
+      DREAMING_CRON_ANCHOR_HOUR: "${DREAMING_CRON_ANCHOR_HOUR}"
+      DICTATOR_USER_IDS: "${DICTATOR_USER_IDS}"
+      NEO4J_URI: "neo4j://neo4j:7687"
+      QDRANT_URL: "http://qdrant:6333"
+      REDIS_URL: "redis://redis:6379"
+      OBSIDIAN_VAULT_PATH: "/data/vault"
+      INGEST_STORAGE_DIR: "/data/ingest"
+      DOCLING_ENABLED: "${DOCLING_ENABLED:-true}"
+      DOCLING_URL: "${DOCLING_URL:-http://docling:5001}"
+      EXEMPLAR_STORE_DIR: "/data/exemplars"
+    volumes:
+      - vault_data:/data/vault
+      - ingest_data:/data/ingest
+      - exemplar_data:/data/exemplars
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import sys; sys.exit(0)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Restarts containers labelled com.neuralscape.autoheal=true when their healthcheck
+  # reports unhealthy (Docker's restart policy only fires on exit). Same settings and
+  # digest pin as docker-compose.yml.
+  autoheal:
+    image: willfarrell/autoheal@sha256:3fd4d591075224304e95d92af8619adda1fe6e1469587e8b5230d946b0926f00
+    restart: unless-stopped
+    network_mode: "none"
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: com.neuralscape.autoheal
+      AUTOHEAL_INTERVAL: "15"
+      AUTOHEAL_START_PERIOD: "90"
+      AUTOHEAL_DEFAULT_STOP_TIMEOUT: "10"
+      CURL_TIMEOUT: "60"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  neo4j_data:
+  qdrant_data:
+  redis_data:
+  ingest_data:
+  exemplar_data:
+  vault_data:
